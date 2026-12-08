@@ -6,6 +6,8 @@ use Magento\Sales\Model\Order;
 use Vindi\Payment\Api\ProductManagementInterface;
 use Vindi\Payment\Api\ProductInterface;
 use Magento\Catalog\Api\Data\ProductInterface as MagentoProductInterface;
+use Magento\Framework\App\ObjectManager;
+use Vindi\Payment\Helper\Data;
 
 /**
  * Class ProductManagement
@@ -18,14 +20,21 @@ class ProductManagement implements ProductManagementInterface
      */
     private $productRepository;
 
+    private $helperData;
+
+    private $subscriptionMapping = false;
+
     /**
      * ProductManagement constructor.
      * @param ProductInterface $productRepository
+     * @param Data|null $helperData
      */
     public function __construct(
-        ProductInterface $productRepository
+        ProductInterface $productRepository,
+        ?Data $helperData = null
     ) {
         $this->productRepository = $productRepository;
+        $this->helperData = $helperData;
     }
 
     /**
@@ -36,7 +45,13 @@ class ProductManagement implements ProductManagementInterface
         $list = [];
         $discounts = [];
 
-        $items = $this->findOrCreateProductsFromOrder($order);
+        $subscriptionMapping = $this->subscriptionMapping;
+        $this->subscriptionMapping = true;
+        try {
+            $items = $this->findOrCreateProductsFromOrder($order);
+        } finally {
+            $this->subscriptionMapping = $subscriptionMapping;
+        }
         foreach ($items as $item) {
             if ($item['amount'] < 0) {
                 array_push($discounts, [
@@ -47,13 +62,17 @@ class ProductManagement implements ProductManagementInterface
                 continue;
             }
 
-            array_push($list, [
+            $productItem = [
                 'product_id' => $item['product_id'],
                 'quantity' => 1,
                 'pricing_schema' => [
                     'price' => $item['amount']
                 ]
-            ]);
+            ];
+            if (isset($item['cycles'])) {
+                $productItem['cycles'] = $item['cycles'];
+            }
+            array_push($list, $productItem);
         }
 
         if (!empty($discounts)) {
@@ -76,16 +95,31 @@ class ProductManagement implements ProductManagementInterface
             $vindiProductId = $this->productRepository
                 ->findOrCreateProduct($item->getSku(), $item->getName(), $productType);
 
+            $oneOff = false;
+            if ($this->subscriptionMapping) {
+                $planItem = $item->getParentItem() ?: $item;
+                $options = $planItem->getProductOptions();
+                if ($this->helperData === null) {
+                    $this->helperData = ObjectManager::getInstance()->get(Data::class);
+                }
+                $oneOff = empty($options['info_buyRequest']['selected_plan_id'])
+                    && !$this->helperData->isVindiPlan($planItem->getProductId());
+            }
+
             for ($i = 0; $i < $item->getQtyOrdered(); $i++) {
                 $itemPrice = $this->getItemPrice($item, $productType);
 
                 if (! $itemPrice)
                     continue;
 
-                array_push($list, [
+                $productItem = [
                     'product_id' => $vindiProductId,
                     'amount' => $itemPrice
-                ]);
+                ];
+                if ($oneOff) {
+                    $productItem['cycles'] = 1;
+                }
+                array_push($list, $productItem);
             }
         }
 
